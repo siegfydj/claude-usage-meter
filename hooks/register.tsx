@@ -28,6 +28,12 @@ function color(percent: number): string {
 
 const warned = new Set<string>()
 
+function line(list: Meter[], now: number): string {
+  return list
+    .map(m => `${LABELS[m.kind] ?? m.kind} ${bar(m.percentUsed)} ${m.percentUsed}%  ${resetsIn(m.resetsAt, now)}`.trimEnd())
+    .join('    ')
+}
+
 async function refresh($: EngineInterface, rateLimits: SessionRateLimit[]) {
   const next = rateLimits.map(({ kind, percentUsed, resetsAt }) => ({ kind, percentUsed, resetsAt }))
   await update($, meters, () => next)
@@ -49,9 +55,20 @@ async function refresh($: EngineInterface, rateLimits: SessionRateLimit[]) {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    await $.command.register({ name: 'meter', description: '顯示一次目前的 5 小時與每週額度用量' })
     const result = await next(e)
     await refresh($, (await $.session.usage()).rateLimits)
     return result
+  })
+
+  on('command.run', { command: 'meter' }, async $ => {
+    const rateLimits = (await $.session.usage()).rateLimits
+    const surfaces = await $.session.surfaces()
+    const context = [`[usage-meter debug] rateLimits=${JSON.stringify(rateLimits)} surfaces=${JSON.stringify(surfaces)}`]
+    if (rateLimits.length === 0) return { text: '這個工作階段沒有回報額度資料', context }
+    const list = rateLimits.map(({ kind, percentUsed, resetsAt }) => ({ kind, percentUsed, resetsAt }))
+    await update($, meters, () => list)
+    return { text: line(list, await $.clock.now()), context }
   })
 
   on('session.measure', async ($, e, next) => {
