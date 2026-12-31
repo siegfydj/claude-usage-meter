@@ -39,6 +39,10 @@ const REMIND_EVERY = num(process.env.USAGE_GUARD_REMIND_EVERY, 10);
 const OVERRIDE_TAG = "#不管用量";
 const MARK = "usage-guard/bin/run.sh";
 const LABELS = { five_hour: "5 小時", seven_day: "每週" };
+const WINDOW_HOURS = { five_hour: 5, seven_day: 168 };
+const SAMPLE_EVERY_MS = 5 * 60_000;
+const SAMPLE_KEEP_MS = 48 * 3600_000;
+
 
 const mode = process.argv[2] ?? "status";
 
@@ -47,12 +51,14 @@ try {
     case "statusline": await statusline(); break;
     case "post": post(await readStdinJson()); break;
     case "prompt": prompt(await readStdinJson()); break;
+    case "pace": console.log(paceLine(process.argv[3])); break;
     case "install": install(); break;
     case "uninstall": uninstall(); break;
     default: printStatus();
   }
 } catch (error) {
   // hook 出錯時放行，不讓工作因為這支腳本卡住。
+  if (process.env.USAGE_GUARD_DEBUG === "1") console.error(error);
   if (mode === "install" || mode === "uninstall") {
     console.error(`usage-guard: ${error.message}`);
     process.exit(1);
@@ -76,6 +82,7 @@ async function statusline() {
         cache[kind] = { used_percentage: w.used_percentage, resets_at: typeof w.resets_at === "number" ? w.resets_at : null };
       }
     }
+    cache.samples = nextSamples(readJson(CACHE_FILE)?.samples, cache);
     writeJsonAtomic(CACHE_FILE, cache);
   }
   const shown = runChain(raw);
@@ -206,12 +213,126 @@ function prompt(input) {
   const text = typeof input?.prompt === "string" ? input.prompt : "";
   if (text.includes(OVERRIDE_TAG)) return;
   const level = currentLevel();
-  if (!level || level.pct < WARN_AT) return;
+  if (!level) return;
+  if (level.pct < WARN_AT) {
+    emit({
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext:
+          `【開工前配速】${paceLine()}` +
+          " 開始分析或較大的工作前，先估這次大約用掉每週額度幾 %，" +
+          `可用 \`bash "$HOME/.claude/${MARK}" pace <預估%>\` 算判斷；` +
+          "超過每天可用量就先停下，提議縮小範圍，並用一行繁體中文回報判斷。小問答不用估。",
+      },
+    });
+    return;
+  }
   emit({
     decision: "block",
     reason: `${describe(level)}，這一輪先不開始。真的要做，請在訊息裡加上「${OVERRIDE_TAG}」。`,
   });
 }
+
+// ---------- 配速 ----------
+
+
+function nextSamples(prev, cache) {
+  const list = Array.isArray(prev) ? prev.filter((x) => cache.t - x.t < SAMPLE_KEEP_MS) : [];
+  const sample = {
+    t: cache.t,
+    fh: cache.five_hour?.used_percentage ?? null, fr: cache.five_hour?.resets_at ?? null,
+    wk: cache.seven_day?.used_percentage ?? null, wr: cache.seven_day?.resets_at ?? null,
+  };
+  // 每 5 分鐘最多記一筆（重置週期換了就馬上記），最新的值本來就在 cache 裡。
+  const last = list[list.length - 1];
+  if (!last || cache.t - last.t >= SAMPLE_EVERY_MS || last.fr !== sample.fr || last.wr !== sample.wr) list.push(sample);
+  return list.slice(-700);
+}
+
+// 每小時用掉幾 %：優先用最近 lookback 小時內同一個重置週期的取樣，取樣太短就用整個週期的平均。
+function burnPerHour(cache, kind, now, lookbackH) {
+  const w = cache[kind];
+  if (!w) return null;
+  const key = kind === "five_hour" ? ["fh", "fr"] : ["wk", "wr"];
+  const same = (cache.samples ?? []).filter((x) => x[key[1]] === w.resets_at && typeof x[key[0]] === "number" && now - x.t <= lookbackH * 3600_000);
+  if (same.length) {
+    const first = same[0];
+    const spanH = (now - first.t) / 3600_000;
+    if (spanH >= 0.25) return { rate: Math.max(0, (w.used_percentage - first[key[0]]) / spanH), basis: "recent" };
+  }
+  if (typeof w.resets_at === "number") {
+    const elapsedH = WINDOW_HOURS[kind] - (w.resets_at * 1000 - now) / 3600_000;
+    if (elapsedH > 0.25) return { rate: w.used_percentage / elapsedH, basis: "average" };
+  }
+  return null;
+}
+
+function hoursText(h) {
+  if (h >= 48) return `${Math.floor(h / 24)} 天 ${Math.round(h % 24)} 小時`;
+  if (h >= 1) return `${h.toFixed(1)} 小時`;
+  return `${Math.max(1, Math.round(h * 60))} 分鐘`;
+}
+
+// 一行配速與停損判斷。estimate：這次工作預估用掉每週額度幾 %（可省略）。
+function paceLine(estimateArg, now = Date.now()) {
+  if (existsSync(OFF_FILE) || process.env.USAGE_GUARD_OFF === "1") return "usage-guard 已關閉。";
+  const cache = readJson(CACHE_FILE);
+  if (!cache || typeof cache.t !== "number" || now - cache.t > MAX_AGE_MS) return "沒有最近的用量讀數，無法精算；請先對話一輪讓狀態列更新。";
+  const wk = cache.seven_day;
+  const fh = cache.five_hour;
+  const parts = [];
+  let verdict = "寬裕，照常做。";
+  let dailyBudget = null;
+  let headroom = null;
+
+  if (wk && !(typeof wk.resets_at === "number" && wk.resets_at * 1000 <= now)) {
+    headroom = Math.max(0, WARN_AT - wk.used_percentage);
+    const leftH = typeof wk.resets_at === "number" ? Math.max(1 / 60, (wk.resets_at * 1000 - now) / 3600_000) : null;
+    let text = `每週 ${round1(wk.used_percentage)}%（到 ${WARN_AT}% 還剩 ${round1(headroom)}%）`;
+    if (leftH) {
+      dailyBudget = headroom / Math.max(leftH / 24, 1 / 24);
+      text += `，${hoursText(leftH)}後重置（${formatReset(wk.resets_at)}），平均每天可用 ${round1(dailyBudget)}%`;
+    }
+    const burn = burnPerHour(cache, "seven_day", now, 3);
+    if (burn && burn.rate > 0 && headroom > 0) {
+      const toWarn = headroom / burn.rate;
+      const pace = leftH && toWarn >= leftH ? `照這速度重置前到不了 ${WARN_AT}%` : `照這速度約 ${hoursText(toWarn)}後到 ${WARN_AT}%`;
+      text += `；${burn.basis === "recent" ? "最近" : "本週平均"}每小時用 ${round1(burn.rate)}%，${pace}`;
+      if (leftH && toWarn < leftH) {
+        verdict = toWarn < 24 ? "停損：照目前速度撐不到重置，只做必要的小事，大工作先停。" : "偏緊：照目前速度撐不到重置，先估用量再做。";
+      }
+    }
+    if (dailyBudget !== null && dailyBudget < 5 && verdict.startsWith("寬裕")) verdict = "偏緊：每天可用量不多，先估用量再做。";
+    parts.push(text);
+  }
+
+  if (fh && !(typeof fh.resets_at === "number" && fh.resets_at * 1000 <= now)) {
+    const head5 = Math.max(0, WARN_AT - fh.used_percentage);
+    let text = `5 小時 ${round1(fh.used_percentage)}%`;
+    const burn = burnPerHour(cache, "five_hour", now, 1);
+    const leftH = typeof fh.resets_at === "number" ? (fh.resets_at * 1000 - now) / 3600_000 : null;
+    if (burn && burn.rate > 0 && head5 > 0) {
+      const toWarn = head5 / burn.rate;
+      text += leftH && toWarn >= leftH ? `，照目前速度重置前到不了 ${WARN_AT}%` : `，約 ${hoursText(toWarn)}後到 ${WARN_AT}%`;
+      if (leftH && toWarn < leftH && toWarn < 1 && verdict.startsWith("寬裕")) verdict = "偏緊：5 小時額度快到了，先做小事或等重置。";
+    }
+    if (fh.resets_at) text += `（${formatReset(fh.resets_at)} 重置）`;
+    parts.push(text);
+  }
+
+  const level = currentLevel(now);
+  if (level && level.pct >= WARN_AT) verdict = `停：${describe(level)}。`;
+
+  const est = Number(estimateArg);
+  if (estimateArg !== undefined && Number.isFinite(est) && est > 0 && headroom !== null && !verdict.startsWith("停：")) {
+    if (est > headroom) verdict = `停：這次預估 ${round1(est)}% 超過剩下的 ${round1(headroom)}%，先縮小範圍或等重置。`;
+    else if (dailyBudget !== null && est > dailyBudget) verdict = `縮小範圍：這次預估 ${round1(est)}% 超過今天可用的 ${round1(dailyBudget)}%。`;
+    else verdict = `可做：這次預估 ${round1(est)}%，在今天可用的 ${dailyBudget !== null ? round1(dailyBudget) : "?"}% 以內。` + (verdict.startsWith("停損") ? "但整體已在停損區，做完就停。" : "");
+  }
+  return `${parts.join("；")}。判斷：${verdict}`;
+}
+
+function round1(n) { return Math.round(n * 10) / 10; }
 
 // ---------- 安裝 ----------
 

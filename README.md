@@ -30,6 +30,7 @@ claude plugin install usage-meter --marketplace siegfydj/claude-usage-meter
 - **90% 收尾**（PostToolUse）：任一項到 90% 時提醒 Claude 先在本機 commit、更新 NOTES.md、回報重置時間再停；之後每 10 次工具呼叫再提醒一次。
 - **95% 強制停**（PostToolUse）：回傳 `continue: false`，結束這一輪。
 - **不開新的一輪**（UserPromptSubmit）：已到 90% 時擋下新訊息，排程任務也一樣。真的要做，在訊息裡加「#不管用量」。
+- **開工前配速**（UserPromptSubmit，未到 90% 時）：每則訊息前附一行精算給 Claude：每週剩多少到 90%、離重置多久、平均每天可用幾 %、最近每小時用掉多少、照這速度幾小時後到 90%，以及判斷（寬裕／偏緊／停損）。Claude 要開始分析或較大的工作前，先估這次會用掉每週額度幾 %，用 `pace <預估%>` 判斷可做、縮小範圍或停。
 - 讀數超過 15 分鐘沒更新、已過重置時間、或讀不到檔時一律放行，不會誤停。
 
 ### 安裝
@@ -46,6 +47,7 @@ node guard/usage-guard.mjs install
 
 ```
 bash ~/.claude/usage-guard/bin/run.sh status      # 看目前讀數與門檻
+bash ~/.claude/usage-guard/bin/run.sh pace 3      # 精算：這次預估用掉每週 3%，撐不撐得到重置
 node guard/usage-guard.mjs uninstall              # 移除並還原原本的狀態列
 touch ~/.claude/usage-guard/off                   # 暫時關閉（刪掉這個檔就恢復）
 ```
